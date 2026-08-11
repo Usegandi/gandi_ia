@@ -1,0 +1,121 @@
+name: Infrastructure Management
+
+on:
+  push:
+    paths:
+      - 'infra/**'
+      - '.github/workflows/infrastructure.yml'
+  workflow_dispatch:
+
+jobs:
+  terraform:
+    name: Terraform
+    runs-on: ubuntu-latest
+    
+    steps:
+    - uses: actions/checkout@v4
+    
+    - name: Determine Environment
+      id: env-setup
+      run: |
+        echo "🌍 Determinando ambiente según la rama..."
+        
+        if [[ "${{ github.ref }}" == "refs/heads/main" ]]; then
+          ENVIRONMENT="prod"
+          IMAGE_TAG="latest"
+        else
+          ENVIRONMENT="dev"
+          IMAGE_TAG="dev"
+        fi
+        
+        echo "environment=$ENVIRONMENT" >> $GITHUB_OUTPUT
+        echo "image_tag=$IMAGE_TAG" >> $GITHUB_OUTPUT
+        echo "working_dir=./infra/envs/$ENVIRONMENT" >> $GITHUB_OUTPUT
+        echo "backend_key=${ENVIRONMENT}/terraform.tfstate" >> $GITHUB_OUTPUT
+    
+    - name: Configure AWS credentials
+      uses: aws-actions/configure-aws-credentials@v4
+      with:
+        aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+        aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        aws-region: us-east-1
+
+    - name: Get AWS Account ID and Setup Backend Infrastructure
+      id: aws-info
+      run: |
+        ACCOUNT_ID=$(aws sts get-caller-identity --query "Account" --output text)
+        BUCKET_NAME="gandi-terraform-state-${ACCOUNT_ID}"
+        TABLE_NAME="gandi-terraform-lock"
+        
+        echo "aws_account_id=$ACCOUNT_ID" >> $GITHUB_OUTPUT
+        echo "bucket_name=$BUCKET_NAME" >> $GITHUB_OUTPUT
+        echo "table_name=$TABLE_NAME" >> $GITHUB_OUTPUT
+        
+        if ! aws s3api head-bucket --bucket "$BUCKET_NAME" 2>/dev/null; then
+          aws s3api create-bucket --bucket "$BUCKET_NAME" --region us-east-1
+          aws s3api put-bucket-versioning --bucket "$BUCKET_NAME" --versioning-configuration Status=Enabled
+        fi
+        
+        if ! aws dynamodb describe-table --table-name "$TABLE_NAME" 2>/dev/null; then
+          aws dynamodb create-table \
+            --table-name "$TABLE_NAME" \
+            --attribute-definitions AttributeName=LockID,AttributeType=S \
+            --key-schema AttributeName=LockID,KeyType=HASH \
+            --provisioned-throughput ReadCapacityUnits=5,WriteCapacityUnits=5
+        fi
+
+    - name: Setup SSH Key
+      run: |
+        mkdir -p ~/.ssh
+        if [ -n "${{ secrets.EC2_SSH_PRIVATE_KEY }}" ]; then
+          echo "${{ secrets.EC2_SSH_PRIVATE_KEY }}" > ~/.ssh/gandi
+          chmod 600 ~/.ssh/gandi
+          ssh-keygen -y -f ~/.ssh/gandi > ~/.ssh/gandi.pub
+          echo "SSH_PUBLIC_KEY=$(cat ~/.ssh/gandi.pub)" >> $GITHUB_ENV
+        else
+          ssh-keygen -t rsa -b 4096 -f ~/.ssh/gandi -N "" -C "github-actions-deploy"
+          echo "SSH_PUBLIC_KEY=$(cat ~/.ssh/gandi.pub)" >> $GITHUB_ENV
+        fi
+
+    - name: Setup Terraform
+      uses: hashicorp/setup-terraform@v3
+      with:
+        terraform_version: 1.9.8
+        
+    - name: Terraform Init
+      working-directory: ${{ steps.env-setup.outputs.working_dir }}
+      run: |
+        terraform init -input=false -reconfigure \
+          -backend-config="bucket=${{ steps.aws-info.outputs.bucket_name }}" \
+          -backend-config="key=${{ steps.env-setup.outputs.backend_key }}" \
+          -backend-config="region=us-east-1" \
+          -backend-config="dynamodb_table=${{ steps.aws-info.outputs.table_name }}"
+
+    - name: Fetch DB Password for Terraform
+      id: db-pass
+      run: |
+        ENV="${{ steps.env-setup.outputs.environment }}"
+        PASS=$(aws ssm get-parameter --name "GANDI_DB_PASSWORD_${ENV}" --with-decryption --query "Parameter.Value" --output text 2>/dev/null || echo "gandi123")
+        echo "::add-mask::$PASS"
+        echo "password=$PASS" >> $GITHUB_OUTPUT
+
+    - name: Terraform Plan
+      working-directory: ${{ steps.env-setup.outputs.working_dir }}
+      env:
+        TF_VAR_db_password: ${{ steps.db-pass.outputs.password }}
+        TF_VAR_ssh_public_key: ${{ env.SSH_PUBLIC_KEY }}
+        TF_VAR_aws_account_id: ${{ steps.aws-info.outputs.aws_account_id }}
+        TF_VAR_image_tag: ${{ steps.env-setup.outputs.image_tag }}
+      run: |
+        terraform plan -no-color -input=false -lock=false -out=tfplan
+
+    - name: Terraform Apply
+      if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev'
+      working-directory: ${{ steps.env-setup.outputs.working_dir }}
+      env:
+        TF_VAR_db_password: ${{ steps.db-pass.outputs.password }}
+        TF_VAR_ssh_public_key: ${{ env.SSH_PUBLIC_KEY }}
+        TF_VAR_aws_account_id: ${{ steps.aws-info.outputs.aws_account_id }}
+        TF_VAR_image_tag: ${{ steps.env-setup.outputs.image_tag }}
+      run: |
+        terraform apply -auto-approve -lock=false tfplan

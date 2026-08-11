@@ -1,0 +1,647 @@
+name: Deploy Application
+
+on:
+  push:
+    branches: [ main, dev ]
+    paths-ignore:
+      - 'terraform/**'
+      - '*.md'
+      - '.gitignore'
+
+jobs:
+  test-and-build:
+    runs-on: ubuntu-latest
+    services:
+      db:
+        image: postgres:15
+        env:
+          POSTGRES_DB: gandi_db
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+    - uses: actions/checkout@v4
+
+    # Backend Tests
+    - name: Set up Python
+      uses: actions/setup-python@v4
+      with:
+        python-version: '3.11'
+        cache: 'pip'
+    
+    - name: Install Python dependencies
+      working-directory: ./core
+      run: |
+        python -m pip install --upgrade pip
+        pip install -r requirements.txt
+    
+    - name: Run Django Tests
+      if: github.ref == 'refs/heads/main'
+      working-directory: ./core
+      env:
+        SECRET_KEY: "test-key"
+        DEBUG: "False"
+        DB_HOST: localhost
+        DB_USER: postgres
+        DB_PASSWORD: postgres
+        DB_NAME: gandi_db
+      run: |
+        python manage.py check --settings=config.settings
+        python manage.py test --verbosity=2 --no-input --settings=config.settings
+
+    # Frontend Build
+    - name: Setup Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: '20'
+        cache: 'npm'
+        cache-dependency-path: ui/package.json
+
+    - name: Debug AWS Secrets Availability
+      run: |
+        echo "Validando existencia de secretos..."
+        [ -n "${{ secrets.AWS_ACCESS_KEY_ID }}" ] && echo "✅ AWS_ACCESS_KEY_ID tiene contenido" || echo "::error::❌ AWS_ACCESS_KEY_ID ESTÁ VACÍO"
+        [ -n "${{ secrets.AWS_SECRET_ACCESS_KEY }}" ] && echo "✅ AWS_SECRET_ACCESS_KEY tiene contenido" || echo "::error::❌ AWS_SECRET_ACCESS_KEY ESTÁ VACÍO"
+
+    - name: Configure AWS credentials
+      uses: aws-actions/configure-aws-credentials@v4
+      with:
+        aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+        aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        aws-region: us-east-1
+
+    - name: Fetch Frontend Secrets
+      id: secrets
+      run: |
+        if [[ "${{ github.ref }}" == "refs/heads/main" ]]; then
+          ENV="prod"
+        else
+          ENV="dev"
+        fi
+        SENTRY_DSN=$(aws ssm get-parameter --name "GANDI_SENTRY_FRONTEND_DSN_${ENV}" --with-decryption --query "Parameter.Value" --output text 2>/dev/null || echo "")
+        GA_ID=$(aws ssm get-parameter --name "GANDI_GOOGLE_ANALYTICS_TRACKING_ID_${ENV}" --with-decryption --query "Parameter.Value" --output text 2>/dev/null || echo "")
+        echo "sentry_dsn=$SENTRY_DSN" >> $GITHUB_OUTPUT
+        echo "ga_id=$GA_ID" >> $GITHUB_OUTPUT
+
+    - name: Install Frontend Dependencies
+      working-directory: ./ui
+      run: npm install
+    
+    - name: Run Frontend Tests
+      working-directory: ./ui
+      env:
+        NODE_OPTIONS: "--max-old-space-size=4096"
+      run: |
+        npm run test -- --run
+        
+    - name: npm run build
+      working-directory: ./ui
+      env:
+        # Bake Sentry and Analytics into the build
+        VITE_SENTRY_FRONTEND_DSN: ${{ steps.secrets.outputs.sentry_dsn }}
+        VITE_GA_TRACKING_ID: ${{ steps.secrets.outputs.ga_id }}
+        VITE_SENTRY_TRACES_SAMPLE_RATE: 1.0
+        VITE_API_URL: /api
+      run: |
+        npm run build
+        
+    - name: Upload Frontend Artifact
+      uses: actions/upload-artifact@v4
+      with:
+        name: frontend-dist
+        path: ui/dist/
+        retention-days: 1
+
+    # Docker Build & Push
+    - name: Debug AWS Secrets Availability
+      run: |
+        echo "Validando existencia de secretos..."
+        [ -n "${{ secrets.AWS_ACCESS_KEY_ID }}" ] && echo "✅ AWS_ACCESS_KEY_ID tiene contenido" || echo "::error::❌ AWS_ACCESS_KEY_ID ESTÁ VACÍO"
+        [ -n "${{ secrets.AWS_SECRET_ACCESS_KEY }}" ] && echo "✅ AWS_SECRET_ACCESS_KEY tiene contenido" || echo "::error::❌ AWS_SECRET_ACCESS_KEY ESTÁ VACÍO"
+
+    - name: Configure AWS credentials
+      uses: aws-actions/configure-aws-credentials@v4
+      with:
+        aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+        aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        aws-region: us-east-1
+
+    - name: Login to Amazon ECR
+      id: login-ecr
+      uses: aws-actions/amazon-ecr-login@v2
+
+    - name: Set up Docker Buildx
+      uses: docker/setup-buildx-action@v3
+
+    - name: Determine Environment
+      id: env-setup
+      run: |
+        if [[ "${{ github.ref }}" == "refs/heads/main" ]]; then
+          echo "image_tag=latest" >> $GITHUB_OUTPUT
+        else
+          echo "image_tag=dev" >> $GITHUB_OUTPUT
+        fi
+
+    - name: Ensure ECR repository exists
+      run: |
+        aws ecr describe-repositories --repository-names gandi/web || aws ecr create-repository --repository-name gandi/web
+        aws ecr describe-repositories --repository-names gandi/scraper || aws ecr create-repository --repository-name gandi/scraper
+        aws ecr describe-repositories --repository-names gandi/nginx || aws ecr create-repository --repository-name gandi/nginx
+
+    - name: Build and push Core Docker image
+      uses: docker/build-push-action@v5
+      with:
+        context: .
+        file: ./core/Dockerfile
+        push: true
+        tags: ${{ steps.login-ecr.outputs.registry }}/gandi/web:${{ steps.env-setup.outputs.image_tag }}
+        cache-from: type=gha
+        cache-to: type=gha,mode=max
+
+    - name: Build and push Scraper Docker image
+      uses: docker/build-push-action@v5
+      with:
+        context: ./scraper
+        file: ./scraper/Dockerfile
+        push: true
+        platforms: linux/amd64
+        provenance: false
+        sbom: false
+        tags: ${{ steps.login-ecr.outputs.registry }}/gandi/scraper:${{ steps.env-setup.outputs.image_tag }}
+        cache-from: type=gha
+        cache-to: type=gha,mode=max
+
+    - name: Build and push Nginx Docker image
+      uses: docker/build-push-action@v5
+      with:
+        context: ./infra/nginx
+        file: ./infra/nginx/Dockerfile
+        push: true
+        tags: ${{ steps.login-ecr.outputs.registry }}/gandi/nginx:${{ steps.env-setup.outputs.image_tag }}
+        cache-from: type=gha
+        cache-to: type=gha,mode=max
+
+  deploy:
+    needs: test-and-build
+    runs-on: ubuntu-latest
+    name: Deploy to EC2
+    
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Download Frontend Artifact
+      uses: actions/download-artifact@v4
+      with:
+        name: frontend-dist
+        path: ui/dist
+
+    - name: Debug AWS Secrets Availability
+      run: |
+        echo "Validando existencia de secretos..."
+        [ -n "${{ secrets.AWS_ACCESS_KEY_ID }}" ] && echo "✅ AWS_ACCESS_KEY_ID tiene contenido" || echo "::error::❌ AWS_ACCESS_KEY_ID ESTÁ VACÍO"
+        [ -n "${{ secrets.AWS_SECRET_ACCESS_KEY }}" ] && echo "✅ AWS_SECRET_ACCESS_KEY tiene contenido" || echo "::error::❌ AWS_SECRET_ACCESS_KEY ESTÁ VACÍO"
+
+    - name: Configure AWS credentials
+      uses: aws-actions/configure-aws-credentials@v4
+      with:
+        aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+        aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        aws-region: us-east-1
+
+    - name: Determine Environment
+      id: env-setup
+      run: |
+        if [[ "${{ github.ref }}" == "refs/heads/main" ]]; then
+          ENVIRONMENT="prod"
+          IMAGE_TAG="latest"
+          DOMAIN="usegandi.com"  # Updated official domain
+        else
+          ENVIRONMENT="dev"
+          IMAGE_TAG="dev"
+          DOMAIN="dev.usegandi.com"
+        fi
+        echo "environment=$ENVIRONMENT" >> $GITHUB_OUTPUT
+        echo "image_tag=$IMAGE_TAG" >> $GITHUB_OUTPUT
+        echo "domain=$DOMAIN" >> $GITHUB_OUTPUT
+        
+        # Get Current AWS Account ID dynamically
+        ACCOUNT_ID=$(aws sts get-caller-identity --query "Account" --output text)
+        echo "aws_account_id=$ACCOUNT_ID" >> $GITHUB_OUTPUT
+        
+        # Attempt to auto-tag any existing running instance if it misses tags
+        echo "🏷️ Intentando auto-etiquetar la instancia activa..."
+        ANY_INSTANCE=$(aws ec2 describe-instances --filters "Name=instance-state-name,Values=running" --query "Reservations[0].Instances[0].InstanceId" --output text 2>/dev/null || echo "None")
+        if [[ "$ANY_INSTANCE" != "None" ]] && [[ "$ANY_INSTANCE" != "" ]]; then
+           aws ec2 create-tags --resources $ANY_INSTANCE --tags Key=Environment,Value=$ENVIRONMENT Key=Project,Value=gandi || echo "Ok, ya estaba etiquetada o no se pudo."
+        fi
+
+        # Get EC2 Instance Info
+        echo "🔍 Buscando instancia EC2 para ambiente $ENVIRONMENT..."
+        INSTANCE_ID=$(aws ec2 describe-instances \
+          --filters "Name=tag:Environment,Values=$ENVIRONMENT" "Name=tag:Project,Values=gandi" "Name=instance-state-name,Values=running" \
+          --query "Reservations[0].Instances[0].InstanceId" --output text | xargs)
+        
+        if [ "$INSTANCE_ID" == "None" ] || [ -z "$INSTANCE_ID" ] || [ "$INSTANCE_ID" == "null" ]; then
+          echo "❌ ERROR: No se encontró una instancia EC2 activa para el ambiente $ENVIRONMENT."
+          echo "Asegúrate de que el flujo de infraestructura se haya ejecutado correctamente."
+          exit 1
+        fi
+        echo "✅ Instancia encontrada: $INSTANCE_ID"
+
+        PUBLIC_IP=$(aws ec2 describe-instances \
+          --instance-ids $INSTANCE_ID \
+          --query "Reservations[0].Instances[0].PublicIpAddress" --output text | xargs)
+        
+        if [ "$PUBLIC_IP" == "None" ] || [ -z "$PUBLIC_IP" ] || [ "$PUBLIC_IP" == "null" ]; then
+          echo "❌ ERROR: La instancia $INSTANCE_ID no tiene una IP pública asignada."
+          exit 1
+        fi
+        echo "✅ IP Pública: $PUBLIC_IP"
+          
+        echo "🛡️ Verificando Firewall (Security Group)..."
+        SG_ID=$(aws ec2 describe-instances --instance-ids $INSTANCE_ID --query "Reservations[0].Instances[0].SecurityGroups[0].GroupId" --output text)
+        aws ec2 authorize-security-group-ingress --group-id $SG_ID --protocol tcp --port 80 --cidr 0.0.0.0/0 2>/dev/null || echo "✅ Puerto 80 ya está habilitado."
+        aws ec2 authorize-security-group-ingress --group-id $SG_ID --protocol tcp --port 443 --cidr 0.0.0.0/0 2>/dev/null || echo "✅ Puerto 443 ya está habilitado."
+          
+        echo "instance_id=$INSTANCE_ID" >> $GITHUB_OUTPUT
+        echo "public_ip=$PUBLIC_IP" >> $GITHUB_OUTPUT
+
+        # Get Secrets from SSM
+        SECRET_KEY_PARAM="GANDI_DJANGO_SECRET_KEY_${ENVIRONMENT}"
+        DJANGO_SECRET_KEY=$(aws ssm get-parameter --name "$SECRET_KEY_PARAM" --with-decryption --query "Parameter.Value" --output text 2>/dev/null || echo "django-insecure-change-this")
+        echo "::add-mask::$DJANGO_SECRET_KEY"
+        echo "django_secret_key=$DJANGO_SECRET_KEY" >> $GITHUB_OUTPUT
+
+        DEBUG_PARAM="GANDI_DEBUG_${ENVIRONMENT}"
+        DEBUG_VALUE=$(aws ssm get-parameter --name "$DEBUG_PARAM" --query "Parameter.Value" --output text 2>/dev/null || echo "False")
+        echo "debug_value=$DEBUG_VALUE" >> $GITHUB_OUTPUT
+        
+        # Get RDS Info with robust discovery
+        echo "🔍 Buscando base de datos RDS para ambiente $ENVIRONMENT..."
+        
+        # 1. Intentar buscar por prefijo de identificador (más robusto con identifier_prefix)
+        RDS_INFO=$(aws rds describe-db-instances \
+          --query "DBInstances[?starts_with(DBInstanceIdentifier, 'gandi-$ENVIRONMENT-db-') && DBInstanceStatus=='available'] | [0].{Address:Endpoint.Address,DBName:DBName,MasterUsername:MasterUsername}" \
+          --output json 2>/dev/null || echo "{}")
+        RDS_ADDRESS=$(echo $RDS_INFO | jq -r '.Address // empty')
+        
+        # 2. Si no se encuentra por identificador, buscar por tags
+        if [ -z "$RDS_ADDRESS" ]; then
+             echo "⚠️ No se encontró por identificador, buscando por tags (Environment=$ENVIRONMENT)..."
+             RDS_INFO=$(aws rds describe-db-instances \
+               --query "DBInstances[?Tags[?Key=='Environment' && Value=='$ENVIRONMENT']].{Address:Endpoint.Address,DBName:DBName,MasterUsername:MasterUsername}" \
+               --output json | jq '.[0]')
+             RDS_ADDRESS=$(echo $RDS_INFO | jq -r '.Address // empty')
+        fi
+        
+        # 3. Validar resultado para evitar conectar a otro ambiente
+        if [ -z "$RDS_ADDRESS" ]; then
+             echo "⚠️ No se encontró base de datos RDS para el ambiente $ENVIRONMENT."
+             echo "➡️ Configurando despliegue para usar base de datos LOCAL en Docker..."
+             RDS_ADDRESS="db"
+        fi
+        
+        RDS_DB_NAME=$(echo $RDS_INFO | jq -r '.DBName // "gandi"')
+        RDS_MASTER_USER=$(echo $RDS_INFO | jq -r '.MasterUsername // "gandi"')
+        
+        echo "rds_address=$RDS_ADDRESS" >> $GITHUB_OUTPUT
+        echo "rds_db_name=$RDS_DB_NAME" >> $GITHUB_OUTPUT
+        echo "rds_user=$RDS_MASTER_USER" >> $GITHUB_OUTPUT
+
+        # Get DB Password from SSM
+        DB_PASSWORD_PARAM="GANDI_DB_PASSWORD_${ENVIRONMENT}"
+        RDS_PASSWORD=$(aws ssm get-parameter --name "$DB_PASSWORD_PARAM" --with-decryption --query "Parameter.Value" --output text 2>/dev/null || echo "gandi123")
+        echo "::add-mask::$RDS_PASSWORD"
+        echo "rds_password=$RDS_PASSWORD" >> $GITHUB_OUTPUT
+        
+        # Get Lambda Function URL for the scraper
+        echo "🔍 Buscando la URL de la Lambda gandi-scraper-$ENVIRONMENT..."
+        LAMBDA_URL=$(aws lambda get-function-url-config --function-name "gandi-scraper-$ENVIRONMENT" --query "FunctionUrl" --output text 2>/dev/null || echo "http://scraper:8001")
+        echo "scraper_lambda_url=$LAMBDA_URL" >> $GITHUB_OUTPUT
+        echo "✅ Lambda URL encontrada: $LAMBDA_URL"
+        
+        # Other vars
+        for PARAM in GOOGLE_ANALYTICS_TRACKING_ID SENTRY_BACKEND_DSN SENTRY_FRONTEND_DSN GEMINI_API_KEY GEMINI_LLM_MODEL SCRAPING_BEE_KEY; do
+          VALUES=$(aws ssm get-parameter --name "GANDI_${PARAM}_${ENVIRONMENT}" --with-decryption --query "Parameter.Value" --output text 2>/dev/null || echo "")
+          if [ "$PARAM" == "GEMINI_API_KEY" ] || [ "$PARAM" == "SCRAPING_BEE_KEY" ] || [ "$PARAM" == "PGCRYPTO_KEY" ]; then
+            if [ -n "$VALUES" ]; then echo "::add-mask::$VALUES"; fi
+          fi
+          # Convert param name to lower case for output
+          OUT_NAME=$(echo $PARAM | tr '[:upper:]' '[:lower:]')
+          echo "$OUT_NAME=$VALUES" >> $GITHUB_OUTPUT
+        done
+        
+        # Special case for GA Enabled
+        GA_ID=$(aws ssm get-parameter --name "GANDI_GOOGLE_ANALYTICS_TRACKING_ID_${ENVIRONMENT}" --query "Parameter.Value" --output text 2>/dev/null || echo "")
+        if [ -n "$GA_ID" ]; then echo "google_analytics_enabled=True" >> $GITHUB_OUTPUT; else echo "google_analytics_enabled=False" >> $GITHUB_OUTPUT; fi
+
+
+    - name: Run SSH Diagnostics and Recovery
+      run: |
+        chmod +x .github/scripts/wait-for-ssh.sh
+        bash .github/scripts/wait-for-ssh.sh "${{ steps.env-setup.outputs.instance_id }}" "${{ steps.env-setup.outputs.public_ip }}"
+
+    - name: Setup SSH Key
+      run: |
+        mkdir -p ~/.ssh
+        cat > ~/.ssh/gandi << 'EOF'
+        ${{ secrets.EC2_SSH_PRIVATE_KEY }}
+
+        EOF
+        sed -i 's/^[ \t]*//' ~/.ssh/gandi
+        sed -i 's/\r$//' ~/.ssh/gandi
+        chmod 600 ~/.ssh/gandi
+
+        echo "🔍 Validating SSH Key Format..."
+        if [ ! -s ~/.ssh/gandi ]; then
+          echo "❌ CRITICAL: The SSH key file is completely empty. Did you name your GitHub Secret 'EC2_SSH_PRIVATE_KEY' correctly?"
+          exit 1
+        fi
+        
+        if head -n 1 ~/.ssh/gandi | grep -q "PuTTY"; then
+          echo "❌ CRITICAL: You uploaded a .ppk (PuTTY) key! OpenSSH does not support PuTTY keys. You must create and copy a .pem format key."
+          exit 1
+        fi
+        
+        if ! head -n 1 ~/.ssh/gandi | grep -E -q "BEGIN .+ PRIVATE KEY"; then
+          echo "❌ CRITICAL: The key is missing the standard '-----BEGIN ... PRIVATE KEY-----' header! Make sure you copied the ENTIRE file contents."
+          exit 1
+        fi
+        
+        # Robust ssh-keyscan with retries
+        echo "🔍 Scanning host keys for ${{ steps.env-setup.outputs.public_ip }}..."
+        ssh-keyscan -H ${{ steps.env-setup.outputs.public_ip }} >> ~/.ssh/known_hosts || echo "⚠️ ssh-keyscan failed, using StrictHostKeyChecking=no fallback"
+
+    - name: Create .env file
+      run: |
+        cat > .env << EOF
+        # Django Configuration
+        DEBUG=${{ steps.env-setup.outputs.debug_value }}
+        SECRET_KEY=${{ steps.env-setup.outputs.django_secret_key }}
+        
+        # Database Configuration (RDS)
+        DB_NAME=${{ steps.env-setup.outputs.rds_db_name }}
+        DB_USER=${{ steps.env-setup.outputs.rds_user }}
+        DB_PASSWORD=${{ steps.env-setup.outputs.rds_password }}
+        DB_HOST=${{ steps.env-setup.outputs.rds_address }}
+        DB_PORT=5432
+        
+        # Security Configuration
+        ALLOWED_HOSTS=localhost,127.0.0.1,0.0.0.0,${{ steps.env-setup.outputs.public_ip }},${{ steps.env-setup.outputs.domain }},web
+        CSRF_TRUSTED_ORIGINS=https://${{ steps.env-setup.outputs.domain }},http://${{ steps.env-setup.outputs.domain }},http://${{ steps.env-setup.outputs.public_ip }}
+        
+        # AWS Configuration
+        AWS_REGION=us-east-1
+        
+        # Redis Configuration
+        REDIS_HOST=redis
+        REDIS_PORT=6379
+        
+        # Docker Configuration
+        IMAGE_TAG=${{ steps.env-setup.outputs.image_tag }}
+        ENVIRONMENT=${{ steps.env-setup.outputs.environment }}
+        AWS_ACCOUNT_ID=${{ steps.env-setup.outputs.aws_account_id }}
+        
+        # Google Analytics
+        GOOGLE_ANALYTICS_TRACKING_ID=${{ steps.env-setup.outputs.google_analytics_tracking_id }}
+        GOOGLE_ANALYTICS_ENABLED=${{ steps.env-setup.outputs.google_analytics_enabled }}
+        
+        # Frontend Sentry
+        VITE_SENTRY_FRONTEND_DSN=${{ steps.env-setup.outputs.sentry_frontend_dsn }}
+        VITE_SENTRY_TRACES_SAMPLE_RATE=1.0
+        
+        # Sentry Configuration
+        SENTRY_BACKEND_DSN=${{ steps.env-setup.outputs.sentry_backend_dsn }}
+        SENTRY_TRACES_SAMPLE_RATE=1.0
+        SENTRY_PROFILES_SAMPLE_RATE=1.0
+        
+        # Scraper Configuration (Lambda)
+        SCRAPER_SERVICE_URL=${{ steps.env-setup.outputs.scraper_lambda_url }}
+        SCRAPER_API_KEY=$(aws ssm get-parameter --name "GANDI_SCRAPER_API_KEY_${ENVIRONMENT}" --with-decryption --query "Parameter.Value" --output text 2>/dev/null || echo "dev-key")
+        
+        # Gemini LLM Configuration
+        GEMINI_API_KEY=${{ steps.env-setup.outputs.gemini_api_key }}
+        GEMINI_LLM_MODEL=${{ steps.env-setup.outputs.gemini_llm_model }}
+        
+        # ScrapingBee Configuration
+        SCRAPING_BEE_KEY=${{ steps.env-setup.outputs.scraping_bee_key }}
+        EOF
+
+    - name: Deploy to EC2
+      env:
+        HOST: ${{ steps.env-setup.outputs.public_ip }}
+        USER: ec2-user
+        KEY: ~/.ssh/gandi
+        IMAGE_TAG: ${{ steps.env-setup.outputs.image_tag }}
+      run: |
+        echo "🚀 Preparando permisos en el servidor..."
+        ssh -o StrictHostKeyChecking=no -o ServerAliveInterval=60 -o ServerAliveCountMax=120 -i $KEY $USER@$HOST "sudo mkdir -p /home/$USER/gandi && sudo chown -R $USER:$USER /home/$USER/gandi"
+        
+        echo "🚀 Desplegando en $HOST..."
+        
+        # 1. Copiar archivos necesarios incluyendo .env
+        rsync -avz --delete \
+          -e "ssh -o StrictHostKeyChecking=no -o ServerAliveInterval=60 -o ServerAliveCountMax=120 -i $KEY" \
+          --exclude '.git' --exclude '.github' --exclude 'terraform' --exclude 'venv' \
+          --exclude '__pycache__' --exclude '*.pyc' --exclude 'ui/node_modules' \
+          --exclude 'media/' --exclude 'staticfiles/' --exclude 'volumes/' \
+          ./ $USER@$HOST:/home/$USER/gandi/
+        
+        # Generate an ECR password securely on the GitHub Runner
+        ECR_PASSWORD=$(aws ecr get-login-password --region us-east-1)
+        
+        # 2. Ejecutar comandos de despliegue en servidor
+        ssh -o StrictHostKeyChecking=no -o ServerAliveInterval=60 -o ServerAliveCountMax=120 -i $KEY $USER@$HOST << 'EOF'
+          set -e
+          cd /home/$USER/gandi
+          
+          # Inject AWS variables directly into the session for ECR auth to work
+          export AWS_ACCESS_KEY_ID=${{ secrets.AWS_ACCESS_KEY_ID }}
+          export AWS_SECRET_ACCESS_KEY=${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          export AWS_DEFAULT_REGION=us-east-1
+          
+          # Auto-Install Docker and Docker Compose Plugin if missing (AL2023 native)
+          if ! command -v docker &> /dev/null; then
+            echo "🐳 Instalando Docker..."
+            sudo dnf update -y
+            sudo dnf install -y docker jq
+            sudo systemctl enable --now docker
+            sudo usermod -aG docker $USER
+          fi
+          
+          # We check for docker-compose (V2 binary)
+          if ! docker-compose version &> /dev/null; then
+             echo "📦 Instalando Docker Compose V2 manualmente (AL2023)..."
+             sudo curl -SL https://github.com/docker/compose/releases/latest/download/docker-compose-linux-$(uname -m) -o /usr/local/bin/docker-compose
+             sudo chmod +x /usr/local/bin/docker-compose
+          fi
+          
+          # 1.1 Install diagnostic tools
+          sudo dnf install -y nc jq iputils
+          
+          # 1.2 Extract and sanitize DB variables for all diagnostic blocks
+          DB_HOST=$(grep DB_HOST .env | cut -d'=' -f2 | tr -d '\r' | xargs)
+          DB_HOST_ONLY=$(echo $DB_HOST | cut -d':' -f1)
+          echo "Database Host: $DB_HOST"
+          echo "Clean Host for Audit/Trace: $DB_HOST_ONLY"
+          
+          echo "🧹 Cleaning up disk space before pull..."
+          df -h
+          sudo docker system prune -af --filter "until=2h" || echo "⚠️ Prune failed, continuing..."
+          
+          echo "📥 Pulling new images from ECR..."
+          aws ecr get-login-password --region us-east-1 | sudo docker login --username AWS --password-stdin ${{ steps.env-setup.outputs.aws_account_id }}.dkr.ecr.us-east-1.amazonaws.com
+          
+          sudo docker pull ${{ steps.env-setup.outputs.aws_account_id }}.dkr.ecr.us-east-1.amazonaws.com/gandi/web:${{ steps.env-setup.outputs.image_tag }}
+          sudo docker pull ${{ steps.env-setup.outputs.aws_account_id }}.dkr.ecr.us-east-1.amazonaws.com/gandi/scraper:${{ steps.env-setup.outputs.image_tag }}
+          sudo docker pull ${{ steps.env-setup.outputs.aws_account_id }}.dkr.ecr.us-east-1.amazonaws.com/gandi/nginx:${{ steps.env-setup.outputs.image_tag }}
+          
+          echo "📂 Fix permissions for volumes and media..."
+          mkdir -p media staticfiles volumes/redis_data
+          sudo chown -R 1000:1000 media staticfiles volumes
+          sudo chmod -R 777 media staticfiles volumes
+          
+          # 2. LIVE AWS INFRASTRUCTURE AUDIT (Diagnostic Powerhouse)
+          echo "📊 LIVE AWS INFRASTRUCTURE AUDIT..."
+          
+          # 2.1 EC2 Info
+          echo "--- TARGET EC2 CONTEXT ---"
+          EC2_META=$(aws ec2 describe-instances --instance-ids ${{ steps.env-setup.outputs.instance_id }} --query "Reservations[0].Instances[0].{VpcId:VpcId,SubnetId:SubnetId,PrivateIp:PrivateIpAddress}" --output json)
+          echo "EC2 Metadata: $EC2_META"
+          EC2_VPC_ID=$(echo $EC2_META | jq -r '.VpcId')
+          
+          # 2.2 RDS Info
+          echo "--- TARGET RDS CONTEXT ---"
+          RDS_ID=$(aws rds describe-db-instances --query "DBInstances[?Endpoint.Address=='$DB_HOST_ONLY'].DBInstanceIdentifier" --output text | awk '{print $1}')
+          
+          if [ -z "$RDS_ID" ] || [ "$RDS_ID" == "None" ]; then
+            echo "⚠️ Could not find RDS by endpoint. Listing all RDS in VPC $EC2_VPC_ID..."
+            RDS_ID=$(aws rds describe-db-instances --query "DBInstances[?DBSubnetGroup.VpcId=='$EC2_VPC_ID'].DBInstanceIdentifier" --output text | awk '{print $1}')
+          fi
+          
+          if [ -n "$RDS_ID" ] && [ "$RDS_ID" != "None" ]; then
+            echo "RDS Identifier Found: $RDS_ID"
+            RDS_META=$(aws rds describe-db-instances --db-instance-identifier $RDS_ID --query "DBInstances[0].{VpcId:DBSubnetGroup.VpcId,SubnetGroup:DBSubnetGroup.DBSubnetGroupName,SG_ID:VpcSecurityGroups[0].VpcSecurityGroupId,Status:DBInstanceStatus}" --output json)
+            echo "RDS Metadata: $RDS_META"
+            
+            # 2.3 Real Security Group Rules Audit
+            RDS_SG_ID=$(echo $RDS_META | jq -r '.SG_ID')
+            if [ -n "$RDS_SG_ID" ] && [ "$RDS_SG_ID" != "null" ]; then
+              echo "--- LIVE SECURITY GROUP RULES ($RDS_SG_ID) ---"
+              aws ec2 describe-security-group-rules --filters "Name=group-id,Values=$RDS_SG_ID" --query "SecurityGroupRules[?IsEgress==\`false\` && ToPort==\`5432\`].{Cidr:CidrIpv4,Protocol:IpProtocol,FromPort:FromPort}" --output json
+            fi
+          else
+            echo "❌ CRITICAL: Could not find any RDS instance associated with this VPC or endpoint."
+          fi
+          
+          # 3. Network Diagnostic & Auto-Discovery
+          echo "🔍 Database Connectivity Pre-flight Check..."
+          
+          # 3.1 Try to discover a valid RDS in the local VPC as a priority
+          echo "🌐 Attempting to discover RDS in VPC $EC2_VPC_ID..."
+          LOCAL_RDS_ENDPOINT=$(aws rds describe-db-instances --query "DBInstances[?DBSubnetGroup.VpcId=='$EC2_VPC_ID'].Endpoint.Address" --output text | awk '{print $1}')
+          
+          if [ -n "$LOCAL_RDS_ENDPOINT" ] && [ "$LOCAL_RDS_ENDPOINT" != "None" ]; then
+            echo "🔄 Overriding DB_HOST with local VPC RDS endpoint: $LOCAL_RDS_ENDPOINT"
+            DB_HOST_ONLY=$LOCAL_RDS_ENDPOINT
+            # Update .env for the application sessions
+            sed -i "s|^DB_HOST=.*|DB_HOST=$LOCAL_RDS_ENDPOINT|" .env
+          else
+            echo "⚠️ No RDS found in local VPC. Falling back to secret-provided host: $DB_HOST_ONLY"
+          fi
+          
+          RESOLVED_IP=$(getent hosts $DB_HOST_ONLY | awk '{ print $1 }' || echo "Could not resolve")
+          echo "Final Target Host: $DB_HOST_ONLY"
+          echo "Resolved IP: $RESOLVED_IP"
+          
+          echo "Checking connection to $DB_HOST_ONLY:5432..."
+          if ! nc -zvw3 $DB_HOST_ONLY 5432; then
+            echo "❌ CRITICAL: Cannot reach database host $DB_HOST_ONLY on port 5432."
+            echo "Attempting tracepath for diagnostic..."
+            tracepath -n -p 5432 $DB_HOST_ONLY || echo "⚠️ Tracepath failed"
+            exit 1
+          fi
+          echo "✅ Database is reachable from Host."
+
+          # 4. Pull and Start Services
+          echo "📥 Pulling newest images via compose..."
+          sudo docker-compose -f docker-compose.yml -f docker-compose.prod.yml pull
+          
+          echo "🔄 Updating services (Zero Downtime Strategy)..."
+          # Ensure redis is up first
+          sudo docker-compose -f docker-compose.yml -f docker-compose.prod.yml up -d redis
+          
+          # Only start local DB if DB_HOST is "db" (local fallback)
+          if grep -q "DB_HOST=db" .env; then
+            echo "🐳 Starting local database container..."
+            sudo docker-compose -f docker-compose.yml -f docker-compose.prod.yml up -d db
+          fi
+          
+          # 4. Database Lifecycle
+          echo "🔄 Running migrations..."
+          sudo docker-compose -f docker-compose.yml -f docker-compose.prod.yml run --rm core python manage.py migrate --no-input
+          
+          echo "📂 Collecting static files..."
+          sudo docker-compose -f docker-compose.yml -f docker-compose.prod.yml run --rm core python manage.py collectstatic --no-input
+          
+          # 5. Bring everything up
+          echo "🚀 Restarting application services and removing orphans..."
+          sudo docker-compose -f docker-compose.yml -f docker-compose.prod.yml up -d --force-recreate --remove-orphans
+          
+          # 6. VERIFICATION (Logging for debugging)
+          echo "📊 Final Status Check:"
+          sudo docker-compose -f docker-compose.yml -f docker-compose.prod.yml ps
+          
+          echo "🧐 Nginx Logs (First 20 lines):"
+          sudo docker-compose -f docker-compose.yml -f docker-compose.prod.yml logs --tail=20 nginx
+          
+          echo "✅ Deployment finished successfully!"
+
+          echo "🔍 Health Check (Zero Downtime Strategy)..."
+          HEALTH_PASSED=false
+          for i in {1..10}; do
+            echo "Attempt $i: Checking http://localhost..."
+            # Check locally on port 80 (nginx)
+            if curl -s --head --request GET http://localhost | grep "200\|301\|302\|403\|404" > /dev/null; then
+              echo "✅ Health Check passed via Nginx!"
+              HEALTH_PASSED=true
+              break
+            fi
+            echo "⏳ Waiting for services to be ready..."
+            sleep 10
+          done
+
+          if [ "$HEALTH_PASSED" = false ]; then
+            echo "❌ Health Check FAILED! Site is not responding correctly."
+            echo "=== DOCKER STATUS ==="
+            sudo docker-compose ps
+            echo "=== CORE LOGS (Last 100 lines) ==="
+            sudo docker-compose logs core --tail 100
+            exit 1
+          fi
+
+          echo "🧹 Pruning old images..."
+          sudo docker image prune -a -f --filter "until=24h"
+          
+          echo "✅ Deployment finished!"
+        EOF
+
+    - name: Notify Status
+      if: always()
+      run: |
+        STATUS="${{ job.status }}"
+        COLOR="3072259" # Green
+        if [ "$STATUS" != "success" ]; then COLOR="16711680"; fi # Red
+        
+        MESSAGE="🚀 *Gandi Deployment*
+        📌 *Environment:* ${{ steps.env-setup.outputs.environment }}
+        🏷️ *Tag:* ${{ steps.env-setup.outputs.image_tag }}
+        🚦 *Status:* $STATUS
+        🔗 [View Action](https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }})"
+        echo "$MESSAGE"

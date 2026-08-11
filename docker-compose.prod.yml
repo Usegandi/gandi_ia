@@ -1,0 +1,114 @@
+services:
+  db:
+    # Disable local database in production since we use AWS RDS
+    profiles:
+      - donotstart
+    deploy:
+      replicas: 0
+
+  core:
+    image: ${AWS_ACCOUNT_ID}.dkr.ecr.us-east-1.amazonaws.com/gandi/web:${IMAGE_TAG}
+    # Use gunicorn or similar for production
+    command: gunicorn config.wsgi:application --bind 0.0.0.0:8000 --workers 3 --timeout 120
+    restart: always
+    environment:
+      - DJANGO_SETTINGS_MODULE=config.settings
+      - DEBUG=False
+      - DB_HOST=${DB_HOST}
+      - DB_NAME=${DB_NAME}
+      - DB_USER=${DB_USER}
+      - DB_PASSWORD=${DB_PASSWORD}
+      - REDIS_URL=redis://redis:6379/1
+      - SCRAPER_API_KEY=${SCRAPER_API_KEY}
+      - GEMINI_API_KEY=${GEMINI_API_KEY}
+      - GEMINI_LLM_MODEL=${GEMINI_LLM_MODEL}
+      - SENTRY_DSN=${SENTRY_DSN}
+      - SENTRY_ENVIRONMENT=${SENTRY_ENVIRONMENT}
+      - SENTRY_TRACES_SAMPLE_RATE=${SENTRY_TRACES_SAMPLE_RATE}
+      - CLOUDWATCH_LOGGING_ENABLED=${CLOUDWATCH_LOGGING_ENABLED}
+      - AWS_CLOUDWATCH_REGION_NAME=${AWS_CLOUDWATCH_REGION_NAME}
+      - AWS_CLOUDWATCH_LOG_GROUP=${AWS_CLOUDWATCH_LOG_GROUP}
+      - AWS_CLOUDWATCH_LOG_STREAM=${AWS_CLOUDWATCH_LOG_STREAM}
+      - AWS_CLOUDWATCH_SEND_INTERVAL=${AWS_CLOUDWATCH_SEND_INTERVAL}
+    volumes:
+      - static_data:/app/staticfiles
+      - media_data:/app/media
+    depends_on:
+      - redis
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  scraper:
+    image: ${AWS_ACCOUNT_ID}.dkr.ecr.us-east-1.amazonaws.com/gandi/scraper:${IMAGE_TAG}
+    restart: always
+    environment:
+      - CORE_API_URL=http://core:8000
+      - SCRAPER_API_KEY=${SCRAPER_API_KEY}
+      - SCRAPING_BEE_KEY=${SCRAPING_BEE_KEY}
+      - SENTRY_DSN=${SENTRY_DSN}
+      - SENTRY_ENVIRONMENT=${SENTRY_ENVIRONMENT}
+      - SENTRY_TRACES_SAMPLE_RATE=${SENTRY_TRACES_SAMPLE_RATE}
+    depends_on:
+      - core
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  celery:
+    image: ${AWS_ACCOUNT_ID}.dkr.ecr.us-east-1.amazonaws.com/gandi/web:${IMAGE_TAG}
+    command: celery -A config worker -l info
+    restart: always
+    environment:
+      - DJANGO_SETTINGS_MODULE=config.settings
+      - DEBUG=False
+      - DB_HOST=${DB_HOST}
+      - DB_NAME=${DB_NAME}
+      - DB_USER=${DB_USER}
+      - DB_PASSWORD=${DB_PASSWORD}
+      - REDIS_URL=redis://redis:6379/1
+      - SCRAPER_API_KEY=${SCRAPER_API_KEY}
+      - GEMINI_API_KEY=${GEMINI_API_KEY}
+      - GEMINI_LLM_MODEL=${GEMINI_LLM_MODEL}
+      - SENTRY_DSN=${SENTRY_DSN}
+      - SENTRY_ENVIRONMENT=${SENTRY_ENVIRONMENT}
+      - SENTRY_TRACES_SAMPLE_RATE=${SENTRY_TRACES_SAMPLE_RATE}
+    depends_on:
+      - redis
+      - core
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  nginx:
+    image: ${AWS_ACCOUNT_ID}.dkr.ecr.us-east-1.amazonaws.com/gandi/nginx:${IMAGE_TAG}
+    restart: always
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./ui/dist:/app/ui_dist:ro
+      - static_data:/app/staticfiles:ro
+      - media_data:/app/media:ro
+      - ./infra/nginx/prod.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      - core
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  ui:
+    profiles:
+      - donotstart
+
+volumes:
+  static_data:
+  media_data:

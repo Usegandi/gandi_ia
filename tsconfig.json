@@ -1,0 +1,9 @@
+{
+  "compilerOptions": {
+    "baseUrl": ".",
+    "paths": {
+      "*": ["ui/node_modules/*", "ui/src/*"]
+    }
+  },
+  "exclude": ["node_modules", "ui/node_modules", "core"]
+}

@@ -1,0 +1,29 @@
+# ─────────────────────────────────────────────────────────────
+# docker-compose.demo.yml — Override para la DEMO read-only.
+#
+# Objetivo: levantar SOLO `db`, `core` y `ui`. Dejar FUERA `scraper`, `celery` y `redis`.
+#
+# Uso (desde la raíz del repo):
+#   # 1) DB primero
+#   docker compose -f docker-compose.yml -f docker-compose.demo.yml up -d db
+#   # 2) core SIN dependencias (evita arrastrar redis por el depends_on del compose base)
+#   docker compose -f docker-compose.yml -f docker-compose.demo.yml up -d --no-deps core
+#   # 3) ui para el E2E
+#   docker compose -f docker-compose.yml -f docker-compose.demo.yml up -d --no-deps ui
+#
+# NOTA: `core` en el compose base declara `depends_on: [redis]`. El merge de compose no permite
+# ELIMINAR ese depends_on desde un override de forma confiable, por eso se usa `--no-deps` al
+# levantar `core`. Los `profiles: [donotstart]` de abajo garantizan además que un `up` sin
+# servicios explícitos tampoco levante scraper/celery/redis.
+# ─────────────────────────────────────────────────────────────
+
+services:
+  # Servicios EXCLUIDOS de la demo: quedan fuera del set por defecto vía profile inactivo.
+  scraper:
+    profiles: ["donotstart"]
+
+  celery:
+    profiles: ["donotstart"]
+
+  redis:
+    profiles: ["donotstart"]

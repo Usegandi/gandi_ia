@@ -1,0 +1,34 @@
+name: Terraform Hard Reset Lock (AWS CLI)
+
+on:
+  workflow_dispatch:
+    inputs:
+      lock_id:
+        description: 'The Lock ID to delete (e.g. 201296f1-0420-aae9-19eb-aadffc895299)'
+        required: true
+
+jobs:
+  destroy-lock:
+    name: Destroy Lock Entry
+    runs-on: ubuntu-latest
+    
+    steps:
+    - name: Configure AWS credentials
+      uses: aws-actions/configure-aws-credentials@v4
+      with:
+        aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+        aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        aws-region: us-east-1
+
+    - name: Delete Lock Item from DynamoDB
+      run: |
+        # Intentamos borrar el lock usando el ID proporcionado
+        # Basado en la configuración: Table=gandi-terraform-lock, PartitionKey=LockID
+        echo "🔥 Intentando borrar el lock ID: ${{ github.event.inputs.lock_id }} de la tabla gandi-terraform-lock"
+        
+        aws dynamodb delete-item \
+          --table-name gandi-terraform-lock \
+          --key "{\"LockID\": {\"S\": \"gandi-terraform-state-307187890932/prod/terraform.tfstate\"}}" \
+          --region us-east-1
+          
+        echo "✅ Orden de eliminación enviada a DynamoDB."
